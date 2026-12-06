@@ -1,7 +1,7 @@
 {
   "schema": 1,
   "module": "github.com/metacubex/mihomo",
-  "module_version": "v1.19.34-0.20261030092237-69c16319b12d",
+  "module_version": "v1.19.35-0.20261129002152-4ffa6eea4bcb",
   "schemes": [
     "hysteria",
     "hysteria2",
@@ -434,6 +434,14 @@
       },
       "username": {
         "kind": "string",
+        "required": false
+      },
+      "ws": {
+        "kind": "bool",
+        "required": false
+      },
+      "ws-opts": {
+        "kind": "object",
         "required": false
       }
     },
@@ -1304,6 +1312,10 @@
         "kind": "string",
         "required": false
       },
+      "mode": {
+        "kind": "string",
+        "required": false
+      },
       "mptcp": {
         "kind": "bool",
         "required": false
@@ -1342,6 +1354,10 @@
       },
       "udp": {
         "kind": "bool",
+        "required": false
+      },
+      "userkey": {
+        "kind": "string",
         "required": false
       },
       "version": {

@@ -43,6 +43,7 @@
 #include "parser/mihomo_scheme_utils.h"
 #include "parser/mihomo_bridge.h"
 #include "parser/subparser.h"
+#include "parser/subscription_userinfo.h"
 #include "script/cron.h"
 #include "script/script_quickjs.h"
 #include "runtime/owner_admission.h"
@@ -417,6 +418,7 @@ std::string getRuleset(RESPONSE_CALLBACK_ARGS) {
   std::vector<RulesetContent> rca;
   RulesetConfigs confs = INIBinding::from<RulesetConfig>::from_ini(vArray);
   refreshRulesets(confs, rca, FetchContext::PublicRequest);
+  bool has_content = false;
   for (RulesetContent &x : rca) {
     std::string content;
     try {
@@ -471,10 +473,22 @@ std::string getRuleset(RESPONSE_CALLBACK_ARGS) {
         request.context->suggestFailure(RequestFailureAttribution::Server);
       return "Service is shutting down.\n服务正在关闭。\n";
     }
-    output_content += convertRuleset(content, x.rule_type);
+    const bool native_domains = type_int == 3 && x.rule_type == RULESET_CLASH_DOMAIN;
+    try {
+      content = convertRulesetSource(x, content, std::numeric_limits<size_t>::max(),
+                                    {.domain_regex = type_int == 4 || type_int == 6,
+                                     .native_domains = native_domains});
+      if (content.empty()) continue;
+      has_content = true;
+      appendRulesetOutput(output_content, std::move(content), type_int, group,
+                          {ClashRuleTypes, SurgeRuleTypes, QuanXRuleTypes}, native_domains);
+    } catch (const RulesetConversionError &error) {
+      *status_code = 400;
+      return std::string("Cannot convert ruleset / 无法转换规则集：") + error.what();
+    }
   }
 
-  if (output_content.empty()) {
+  if (!has_content) {
     *status_code = 400;
     return "Invalid request: no valid rules were found in the supplied "
            "ruleset source.\n"
@@ -484,9 +498,7 @@ std::string getRuleset(RESPONSE_CALLBACK_ARGS) {
            "请检查链接是否可访问，以及规则集类型是否与内容匹配。";
   }
 
-  return formatRulesetOutput(
-      std::move(output_content), type_int, group,
-      RulesetTypeCatalogs{ClashRuleTypes, SurgeRuleTypes, QuanXRuleTypes});
+  return finishRulesetOutput(std::move(output_content), type_int);
 }
 
 bool checkExternalBase(const std::string &path, std::string &dest,
@@ -3814,16 +3826,16 @@ static std::string parseSubRequestArguments(Request &request,
   parsed.surge_version_text = getUrlArg(argument, "ver");
   parsed.explain_mode = isTruthyRequestValue(getUrlArg(argument, "explain"));
   parsed.explain.enabled = parsed.explain_mode;
-  parsed.explain.proxy_config =
-      parseProxy(settings.proxyConfig, settings.proxyBypass).describe();
-  parsed.explain.proxy_ruleset =
-      parseProxy(settings.proxyRuleset, settings.proxyBypass).describe();
-  parsed.explain.proxy_subscription =
-      parseProxy(settings.proxySubscription, settings.proxyBypass).describe();
-  parsed.explain.proxy_bypass =
-      ProxyBypassPolicy::parse(settings.proxyBypass).describe();
   parsed.explain.requested_target = parsed.target;
   if (parsed.explain_mode) {
+    parsed.explain.proxy_config =
+        parseProxy(settings.proxyConfig, settings.proxyBypass).describe();
+    parsed.explain.proxy_ruleset =
+        parseProxy(settings.proxyRuleset, settings.proxyBypass).describe();
+    parsed.explain.proxy_subscription =
+        parseProxy(settings.proxySubscription, settings.proxyBypass).describe();
+    parsed.explain.proxy_bypass =
+        ProxyBypassPolicy::parse(settings.proxyBypass).describe();
     std::string rawUrlForLog = getUrlArg(argument, "url");
     const bool target_is_known = parsed.target == "auto" ||
                                  findTargetDescriptor(parsed.target) != nullptr;
@@ -4120,6 +4132,8 @@ static std::string buildEffectiveSubPolicy(Request &request,
       parsed.generate_classical_rule_provider.get();
   policy.generator.provider_proxy_direct =
       parsed.provider_proxy_direct.get(settings.proxyProviderDirect);
+  policy.generator.provider_health_check_url =
+      settings.proxyProviderHealthCheckUrl;
   // 无论 expand 取何值，均强制使用 Mihomo 新字段名（proxy-groups / rules）
   // 避免因全局配置为旧字段名而导致 Mihomo 无法识别
   policy.generator.clash_new_field_name = true;
@@ -4600,43 +4614,33 @@ static std::string buildExternalConfigFetchPlan(
              " 不存在、不可读或超出允许的本地目录。请检查文件路径和 "
              "base_path；本次未生成不完整的配置。";
     }
+    auto refresh_mode = RulesetRefreshMode::FetchAll;
+    if (parsed.target == "stash")
+      refresh_mode = RulesetRefreshMode::PreferNativeStashProviders;
+    else if ((parsed.target == "clash" || parsed.target == "clashr") &&
+             (!policy.generator.managed_config_prefix.empty() || policy.generator.clash_script))
+      refresh_mode = policy.generator.clash_classical_ruleset && !policy.generator.managed_config_prefix.empty()
+                         ? RulesetRefreshMode::PreferClashClassicalProviders
+                         : RulesetRefreshMode::PreferClashProviders;
+    const bool reuse_cached_rulesets =
+        !settings.updateRulesetOnRequest && policy.custom_rulesets == settings.customRulesets &&
+        settings.rulesetsContent.size() == policy.custom_rulesets.size();
     if (!dependency_resolution) {
-      const bool stash_native_rulesets = parsed.target == "stash";
-      if (stash_native_rulesets) {
-        const bool reuse_cached_rulesets =
-            policy.custom_rulesets == settings.customRulesets &&
-            !settings.updateRulesetOnRequest &&
-            settings.rulesetsContent.size() == policy.custom_rulesets.size();
-        refreshRulesets(policy.custom_rulesets, plan.ruleset_content,
-                        rulesetFetchContext,
-                        RulesetRefreshMode::PreferNativeStashProviders,
-                        reuse_cached_rulesets ? &settings.rulesetsContent
-                                              : nullptr);
-      } else if (policy.custom_rulesets != settings.customRulesets) {
-        refreshRulesets(policy.custom_rulesets, plan.ruleset_content,
-                        rulesetFetchContext);
-      } else if (settings.updateRulesetOnRequest) {
-        refreshRulesets(policy.custom_rulesets, plan.ruleset_content,
-                        rulesetFetchContext);
-      } else {
+      if (reuse_cached_rulesets && refresh_mode != RulesetRefreshMode::PreferNativeStashProviders)
         plan.ruleset_content = settings.rulesetsContent;
-      }
+      else
+        refreshRulesets(policy.custom_rulesets, plan.ruleset_content, rulesetFetchContext,
+                        refresh_mode, reuse_cached_rulesets ? &settings.rulesetsContent : nullptr);
     } else {
       plan.ruleset_content.clear();
       plan.ruleset_content.reserve(policy.custom_rulesets.size());
       const ProxyPolicy ruleset_proxy =
           parseProxy(settings.proxyRuleset, settings.proxyBypass);
-      const bool reuse_cached_rulesets =
-          policy.custom_rulesets == settings.customRulesets &&
-          !settings.updateRulesetOnRequest &&
-          settings.rulesetsContent.size() == policy.custom_rulesets.size();
       for (size_t index = 0; index < policy.custom_rulesets.size(); ++index) {
         if (reuse_cached_rulesets) {
           RulesetContent content = settings.rulesetsContent[index];
-          if (content.delivery == RulesetDelivery::NativeStashProvider) {
-            content.resolved_content =
-                std::make_shared<const std::string>();
-          } else if (!content.resolved_content) {
+          content.delivery = rulesetDelivery(refresh_mode, content.rule_type, content.rule_path, content.options);
+          if (content.delivery == RulesetDelivery::ServerFetched && !content.resolved_content) {
             AsyncConversionResourceRequest request;
             request.kind = ConversionResourceKind::Ruleset;
             request.source_index = index;
@@ -4692,26 +4696,8 @@ static std::string buildExternalConfigFetchPlan(
                    "规则集选项 no-resolve 仅适用于 clash-ipcidr，已对策略组 '" +
                        content.rule_group + "' 安全忽略。");
         }
-        std::string native_path = toLower(content.rule_path);
-        const size_t query = native_path.find_first_of("?#");
-        if (query != std::string::npos)
-          native_path.erase(query);
-        const bool native_stash_provider =
-            parsed.target == "stash" &&
-            (startsWith(content.rule_path, "https://") ||
-             startsWith(content.rule_path, "http://")) &&
-            (content.rule_type == RULESET_CLASH_DOMAIN ||
-             content.rule_type == RULESET_CLASH_IPCIDR ||
-             content.rule_type == RULESET_CLASH_CLASSICAL) &&
-            (!content.options.stash_format.empty() ||
-             endsWith(native_path, ".mrs") ||
-             endsWith(native_path, ".yaml") ||
-             endsWith(native_path, ".yml"));
-        if (native_stash_provider) {
-          content.delivery = RulesetDelivery::NativeStashProvider;
-          content.resolved_content =
-              std::make_shared<const std::string>();
-        } else {
+        content.delivery = rulesetDelivery(refresh_mode, content.rule_type, content.rule_path, content.options);
+        if (content.delivery == RulesetDelivery::ServerFetched) {
           AsyncConversionResourceRequest request;
           request.kind = ConversionResourceKind::Ruleset;
           request.source_index = index;
@@ -5440,7 +5426,12 @@ static SubStageResponse processSubscriptionNodes(
         resolution->require_resolved;
   }
 
+  auto logSourceFetch = [](const std::string &url) {
+    if (shouldLog(LOG_LEVEL_INFO))
+      writeLog(LOG_LEVEL_INFO, "正在从 URL 获取节点数据：" + summarizeUrlForLog(url) + "。");
+  };
   auto logRouteSelection = [&]() {
+    if (!shouldLog(LOG_LEVEL_INFO)) return;
     const size_t provider_count = ext.providers.size();
     const size_t remote_count = ext.quanx_server_remotes.size() +
                                 ext.surge_policy_paths.size() +
@@ -5489,6 +5480,11 @@ static SubStageResponse processSubscriptionNodes(
     }
     writeLog(LOG_LEVEL_INFO, event);
   };
+  auto failedSourceResponse = [&]() -> SubStageResponse {
+    *status_code = 400;
+    return {true, "Invalid request: a source does not contain supported proxy nodes.\n"
+                  "无效请求：某个来源未能提供受支持的节点。请检查订阅链接、节点格式和过滤条件。"};
+  };
 
   if (!settings.insertUrls.empty() && argEnableInsert) {
     groupID = -1;
@@ -5497,7 +5493,7 @@ static SubStageResponse processSubscriptionNodes(
     importItems(urls, true);
     for (std::string &x : urls) {
       x = regTrim(x);
-      writeLog(LOG_LEVEL_INFO, "正在从 URL 获取节点数据：" + summarizeUrlForLog(x) + "。");
+      logSourceFetch(x);
       source_calls++;
       if (addNodes(x, insert_nodes, groupID, parse_set) == -1) {
         source_failures++;
@@ -5507,14 +5503,7 @@ static SubStageResponse processSubscriptionNodes(
                        summarizeUrlForLog(x));
         else {
           logRouteSelection();
-          *status_code = 400;
-          return {true,
-                  "Invalid request: this link does not contain any supported "
-                  "proxy nodes.\n"
-                  "无效请求：该链接不包含任何受支持的代理节点。\n"
-                  "Please check whether the link is reachable and the node "
-                  "URI format is supported.\n"
-                  "请检查链接是否可访问，以及节点 URI 格式是否受支持。"};
+          return failedSourceResponse();
         }
       }
       groupID--;
@@ -5586,9 +5575,10 @@ static SubStageResponse processSubscriptionNodes(
       bool url_decoded = false;
       std::string user_agent;
       bool has_user_agent = false;
+      int group_id = 0;
     };
     std::vector<SubscriptionLinkItem> subscription_urls;
-    std::vector<std::string> node_urls;
+    std::vector<std::pair<std::string, int>> node_urls;
 
     for (size_t index = 0; index < urls.size(); ++index) {
       std::string &x = urls[index];
@@ -5601,8 +5591,10 @@ static SubStageResponse processSubscriptionNodes(
       std::string link = tagged.link.empty() ? x : tagged.link;
       bool isNodeLink = tagged.has_node ||
                         mihomo::isSupportedNonHttpSchemeLink(link);
+      const int source_group_id = groupID++;
+      const bool inline_subscription = startsWith(link, "data:");
 
-      if (isNodeLink) {
+      if (isNodeLink || inline_subscription) {
         if (tagged.has_interval) {
           *status_code = 400;
           return {true, providerIntervalScopeError(index)};
@@ -5616,15 +5608,18 @@ static SubStageResponse processSubscriptionNodes(
           node_link = "tag:" + tagged.tag + "," + node_link;
         writeLog(LOG_LEVEL_INFO, "检测到节点链接：" + summarizeUrlForLog(link) +
                         "，将直接解析。");
-        node_urls.push_back(node_link);
-        explain.node_link_count++;
-      } else if (isLink(link) || mihomo::isHttpSchemeLink(link)) {
+        node_urls.emplace_back(std::move(node_link), source_group_id);
+        if (inline_subscription)
+          explain.subscription_url_count++;
+        else
+          explain.node_link_count++;
+      } else if (mihomo::isHttpSchemeLink(link)) {
         writeLog(LOG_LEVEL_INFO, "检测到订阅链接：" + summarizeUrlForLog(link) +
                         "，将创建 provider。");
         subscription_urls.push_back(
             {link, tagged.tag, tagged.provider, tagged.interval,
              tagged.proxy_direct, tagged.has_interval, tagged.has_proxy_direct,
-             tagged.link_decoded, tagged.user_agent, tagged.has_user_agent});
+             tagged.link_decoded, tagged.user_agent, tagged.has_user_agent, source_group_id});
         explain.subscription_url_count++;
       } else {
         if (tagged.has_interval) {
@@ -5640,7 +5635,7 @@ static SubStageResponse processSubscriptionNodes(
           node_link = "tag:" + tagged.tag + "," + link;
         writeLog(LOG_LEVEL_WARNING, "未知 URL 类型：" + summarizeUrlForLog(link) +
                         "，按节点链接处理。");
-        node_urls.push_back(node_link);
+        node_urls.emplace_back(std::move(node_link), source_group_id);
         explain.node_link_count++;
         explain.unknown_node_link_count++;
       }
@@ -5701,7 +5696,7 @@ static SubStageResponse processSubscriptionNodes(
         provider.proxy_direct =
             item.has_proxy_direct ? item.proxy_direct
                                   : ext.provider_proxy_direct;
-        provider.groupId = groupID;
+        provider.groupId = item.group_id;
         provider.path = "./providers/" + provider.name + ".yaml";
         provider.user_agent =
             item.has_user_agent ? item.user_agent : provider_user_agent;
@@ -5726,30 +5721,31 @@ static SubStageResponse processSubscriptionNodes(
                      summarizeUrlForLog(provider.url));
 
         ext.providers.push_back(provider);
-        SubExplainProvider explain_provider;
-        explain_provider.name_generated = generated_provider_name;
-        if (generated_provider_name) {
-          const std::string safe_name =
-              "Provider_Auto_" +
-              std::to_string(++generated_explain_provider_index);
-          explain_provider.name = safe_name;
-          explain_provider.path = "./providers/" + safe_name + ".yaml";
-        } else {
-          explain_provider.name = provider.name;
-          explain_provider.path = provider.path;
+        if (parsed.explain_mode) {
+          SubExplainProvider explain_provider;
+          explain_provider.name_generated = generated_provider_name;
+          if (generated_provider_name) {
+            const std::string safe_name =
+                "Provider_Auto_" +
+                std::to_string(++generated_explain_provider_index);
+            explain_provider.name = safe_name;
+            explain_provider.path = "./providers/" + safe_name + ".yaml";
+          } else {
+            explain_provider.name = provider.name;
+            explain_provider.path = provider.path;
+          }
+          explain_provider.tag = provider.tag;
+          explain_provider.source_summary = summarizeUrlForLog(provider.url);
+          explain_provider.filter_present = !provider.filter.empty();
+          explain_provider.exclude_filter_present =
+              !provider.exclude_filter.empty();
+          explain_provider.group_id = provider.groupId;
+          explain_provider.interval = provider.interval;
+          explain_provider.proxy_direct = provider.proxy_direct;
+          if (item.has_user_agent)
+            explain_provider.explicit_user_agent_length = provider.user_agent.size();
+          explain.providers.push_back(std::move(explain_provider));
         }
-        explain_provider.tag = provider.tag;
-        explain_provider.source_summary = summarizeUrlForLog(provider.url);
-        explain_provider.filter_present = !provider.filter.empty();
-        explain_provider.exclude_filter_present =
-            !provider.exclude_filter.empty();
-        explain_provider.group_id = provider.groupId;
-        explain_provider.interval = provider.interval;
-        explain_provider.proxy_direct = provider.proxy_direct;
-        if (item.has_user_agent)
-          explain_provider.explicit_user_agent_length = provider.user_agent.size();
-        explain.providers.push_back(std::move(explain_provider));
-        groupID++;
       }
     } else {
       writeLog(LOG_LEVEL_INFO, "未检测到订阅 URL，禁用 proxy-provider 模式。");
@@ -5760,18 +5756,28 @@ static SubStageResponse processSubscriptionNodes(
       writeLog(LOG_LEVEL_INFO,
                "正在直接解析 " + std::to_string(node_urls.size()) +
                    " 个节点链接。");
-      importItems(node_urls, true, FetchContext::PublicRequest);
-      for (std::string &x : node_urls) {
-        writeLog(LOG_LEVEL_INFO, "正在从 URL 获取节点数据：" + summarizeUrlForLog(x) +
-                        "。");
+      auto parse_local_source = [&](const std::string &x, int source_group_id) {
+        logSourceFetch(x);
         source_calls++;
-        if (addNodes(x, nodes, groupID, parse_set) == -1) {
+        if (addNodes(x, nodes, source_group_id, parse_set) == -1) {
           source_failures++;
           writeLog(LOG_LEVEL_WARNING,
                    "已跳过无效节点链接：" + summarizeUrlForLog(x) +
                        "，继续处理其他节点。");
         }
-        groupID++;
+      };
+      for (const auto &[link, source_group_id] : node_urls) {
+        if (link.find("!!import:") == std::string::npos) {
+          parse_local_source(link, source_group_id);
+          continue;
+        }
+        string_array imported{link};
+        if (importItems(imported, true, FetchContext::PublicRequest) != 0) {
+          ++source_failures;
+          continue;
+        }
+        for (const auto &item : imported)
+          parse_local_source(item, source_group_id);
       }
     }
   } else if (quanx_remote_eligible) {
@@ -6008,17 +6014,19 @@ static SubStageResponse processSubscriptionNodes(
                    std::to_string(provider.group_id) + " interval=" +
                    std::to_string(provider.interval) + " source=" +
                    summarizeUrlForLog(provider.url));
-      SubExplainProvider explain_provider;
-      explain_provider.backend = "stash-client";
-      explain_provider.name = provider.name;
-      explain_provider.tag = provider.source_tag;
-      explain_provider.source_summary = summarizeUrlForLog(provider.url);
-      explain_provider.path = provider.path;
-      explain_provider.name_generated = item.requested_name.empty();
-      explain_provider.group_id = provider.group_id;
-      explain_provider.interval = provider.interval;
-      explain_provider.proxy_direct = false;
-      explain.providers.push_back(std::move(explain_provider));
+      if (parsed.explain_mode) {
+        SubExplainProvider explain_provider;
+        explain_provider.backend = "stash-client";
+        explain_provider.name = provider.name;
+        explain_provider.tag = provider.source_tag;
+        explain_provider.source_summary = summarizeUrlForLog(provider.url);
+        explain_provider.path = provider.path;
+        explain_provider.name_generated = item.requested_name.empty();
+        explain_provider.group_id = provider.group_id;
+        explain_provider.interval = provider.interval;
+        explain_provider.proxy_direct = false;
+        explain.providers.push_back(std::move(explain_provider));
+      }
       ext.stash_proxy_providers.push_back(std::move(provider));
     }
 
@@ -6296,10 +6304,11 @@ static SubStageResponse processSubscriptionNodes(
       }
     }
   } else {
-    importItems(urls, true, FetchContext::PublicRequest);
+    if (importItems(urls, true, FetchContext::PublicRequest) != 0 && !settings.skipFailedLinks)
+      return failedSourceResponse();
     for (std::string &x : urls) {
       x = regTrim(x);
-      writeLog(LOG_LEVEL_INFO, "正在从 URL 获取节点数据：" + summarizeUrlForLog(x) + "。");
+      logSourceFetch(x);
       source_calls++;
       parse_settings item_parse_set = parse_set;
       if (native_remote_target) {
@@ -6330,6 +6339,8 @@ static SubStageResponse processSubscriptionNodes(
   explain.insert_node_count = insert_nodes.size();
   explain.direct_node_count = nodes.size();
   logRouteSelection();
+  if (!settings.skipFailedLinks && source_failures != 0)
+    return failedSourceResponse();
   if (!argProviderHeaders.empty() && !ext.nodelist && ext.providers.empty() &&
       ext.stash_proxy_providers.empty()) {
     *status_code = 400;
@@ -6592,7 +6603,7 @@ static SubStageResponse dispatchTargetGenerator(
     SubscriptionNodeState &subscription, TargetGenerationState &generation,
     const std::string *resolved_base_content = nullptr,
     std::vector<PendingUpload> *deferred_uploads = nullptr,
-    size_t max_output_bytes = std::numeric_limits<size_t>::max()) {
+    size_t max_output_bytes = std::numeric_limits<size_t>::max()) try {
   auto &argument = request.argument;
   int *status_code = &response.status_code;
   auto &target = parsed.target;
@@ -6657,6 +6668,11 @@ static SubStageResponse dispatchTargetGenerator(
       output = proxyToClash(nodes, base_content, ruleset_content,
                             policy.custom_proxy_groups, target == "clashr",
                             ext, max_output_bytes);
+      if (parsed.explain_mode) {
+        for (size_t i = 0; i < ext.providers.size(); ++i)
+          if (!parsed.explain.providers[i].name_generated)
+            parsed.explain.providers[i].path = ext.providers[i].path;
+      }
       if (!ext.external_rule_error.empty()) {
         *status_code = 400;
         return {true, ext.external_rule_error};
@@ -7095,6 +7111,11 @@ static SubStageResponse dispatchTargetGenerator(
              "GIST_OPTIONAL_UPLOAD_FAILED action=return-conversion-result");
   writeLog(LOG_LEVEL_INFO, "生成完成。");
   return {};
+} catch (const RulesetConversionError &error) {
+  response.status_code = 400;
+  response.content_type = "text/plain; charset=utf-8";
+  return {true, std::string("Cannot convert ruleset / 无法转换规则集：") +
+                    error.what()};
 }
 
 static std::string assembleSubResponse(
@@ -8276,12 +8297,10 @@ private:
   }
 
 #ifndef NO_JS_RUNTIME
-  void executeQuickJsPass(qjs::Context &context,
-                          bool resolved_subscriptions) {
+  void executeQuickJsPass(qjs::Context &context) {
     ScopedBoundedOutputReservation memory([this](uint64_t bytes) {
       return chargeWorkingBytes(bytes);
     });
-    (void)resolved_subscriptions;
     Settings lane_settings = *settings_;
     SettingsSnapshot lane_snapshot =
         std::make_shared<const Settings>(std::move(lane_settings));
@@ -8342,8 +8361,7 @@ private:
     }
   }
 
-  void startQuickJsPass(ConversionFlow &flow,
-                        bool resolved_subscriptions) {
+  void startQuickJsPass(ConversionFlow &flow) {
     QuickJsLane *lane = globalQuickJsLane();
     if (!lane)
       throw std::runtime_error("force max QuickJS lane unavailable");
@@ -8359,22 +8377,16 @@ private:
     auto self = shared_from_this();
     if (!runQuickJsOnFlow(
             flow, *lane, std::move(options),
-            [self, resolved_subscriptions](qjs::Context &context) {
-              self->executeQuickJsPass(context,
-                                       resolved_subscriptions);
+            [self](qjs::Context &context) {
+              self->executeQuickJsPass(context);
             },
-            [self, resolved_subscriptions](
-                ConversionFlow &resumed,
-                QuickJsTaskResult result) mutable {
-              self->quickJsPassReady(resumed, result,
-                                     resolved_subscriptions);
+            [self](ConversionFlow &resumed, QuickJsTaskResult result) {
+              self->quickJsPassReady(resumed, result);
             }))
       throw std::runtime_error("failed to submit force max QuickJS pass");
   }
 
-  void quickJsPassReady(ConversionFlow &flow, QuickJsTaskResult result,
-                        bool resolved_subscriptions) {
-    (void)resolved_subscriptions;
+  void quickJsPassReady(ConversionFlow &flow, QuickJsTaskResult result) {
     if (result.status != QuickJsTaskStatus::Success) {
       if (result.status == QuickJsTaskStatus::Capacity) {
         working_capacity_exceeded_ = true;
@@ -8692,7 +8704,7 @@ private:
 #ifndef NO_JS_RUNTIME
       if (requiresQuickJsLane()) {
         releaseResolvedDependencyPayloads();
-        startQuickJsPass(flow, false);
+        startQuickJsPass(flow);
         return;
       }
 #endif
@@ -9336,17 +9348,13 @@ inline std::string intToStream(unsigned long long stream) {
   return {chrs};
 }
 
-std::string subInfoToMessage(std::string subinfo) {
+std::string subInfoToMessage(const std::string &subinfo) {
   using ull = unsigned long long;
-  subinfo = replaceAllDistinct(subinfo, "; ", "&");
+  const auto fields = parseSubscriptionUserInfoFields(subinfo);
   std::string retdata, useddata = "N/A", totaldata = "N/A", expirydata = "N/A";
-  std::string upload = getUrlArg(subinfo, "upload"),
-              download = getUrlArg(subinfo, "download"),
-              total = getUrlArg(subinfo, "total"),
-              expire = getUrlArg(subinfo, "expire");
-  ull used = to_number<ull>(upload, 0) + to_number<ull>(download, 0),
-      tot = to_number<ull>(total, 0);
-  auto expiry = to_number<time_t>(expire, 0);
+  ull used = to_number<ull>(fields.upload, 0) + to_number<ull>(fields.download, 0),
+      tot = to_number<ull>(fields.total, 0);
+  auto expiry = to_number<time_t>(fields.expire, 0);
   if (used != 0)
     useddata = intToStream(used);
   if (tot != 0)
@@ -9354,9 +9362,9 @@ std::string subInfoToMessage(std::string subinfo) {
   if (expiry != 0) {
     char buffer[30];
     struct tm dt;
-    localtime_r(&expiry, &dt);
-    strftime(buffer, sizeof(buffer), "%Y-%m-%d %H:%M", &dt);
-    expirydata.assign(buffer);
+    if (localtime_r(&expiry, &dt) &&
+        strftime(buffer, sizeof(buffer), "%Y-%m-%d %H:%M", &dt))
+      expirydata.assign(buffer);
   }
   if (useddata == "N/A" && totaldata == "N/A" && expirydata == "N/A")
     retdata = "不可用";

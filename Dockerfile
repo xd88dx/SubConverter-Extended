@@ -27,6 +27,7 @@ COPY bridge/age.go ./
 COPY bridge/parser.go ./
 COPY bridge/preprocess.go ./
 COPY bridge/mieru.go ./
+COPY bridge/mrs.go ./
 COPY bridge/cmd/portable-updater/ ./cmd/portable-updater/
 
 RUN set -xe && \
@@ -281,6 +282,7 @@ RUN apk add --no-cache ca-certificates tzdata && \
 
 COPY --from=builder --chmod=0755 /src/subconverter /usr/bin/subconverter
 COPY --from=builder /src/base /base/
+COPY resources/package-defaults/generate.ini resources/package-defaults/gistconf.ini /base/
 COPY --from=builder /runtime-libs/ /
 
 ENV LD_LIBRARY_PATH="/lib/x86_64-linux-gnu:/usr/lib/x86_64-linux-gnu:/lib/aarch64-linux-gnu:/usr/lib/aarch64-linux-gnu:/lib64:/usr/lib"

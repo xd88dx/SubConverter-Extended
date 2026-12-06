@@ -275,6 +275,7 @@ bool joinOwnedWebGetContinuationRuntime(
     bool shutdown_compute = true) noexcept;
 bool asyncFetchEngineAvailable() noexcept;
 bool outboundResolverMayUseThreads() noexcept;
+void preparePublicDnsResolver(int concurrency);
 bool initializeAsyncFetchEngine() noexcept;
 bool prepareAsyncFetchEngineCandidate() noexcept;
 bool commitAsyncFetchEngineCandidate() noexcept;
@@ -290,6 +291,7 @@ std::string webGet(const std::string &url, const ProxyPolicy &proxy,
                    std::string *response_headers = nullptr,
                    string_icase_map *request_headers = nullptr,
                    FetchContext context = FetchContext::TrustedConfig);
+bool isValidHttpUrl(const std::string &url);
 bool isFetchUrlAllowed(const std::string &url, FetchContext context);
 void requestOutboundFetchShutdown() noexcept;
 bool joinOutboundFetchShutdown() noexcept;

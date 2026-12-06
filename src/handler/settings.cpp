@@ -303,6 +303,15 @@ static bool requireProxyProviderDirect(const std::string &value) {
   return proxy_direct;
 }
 
+static std::string readProxyProviderHealthCheckUrl(const std::string &value) {
+  std::string url = trim(value);
+  if (!url.empty() && !isValidHttpUrl(url)) {
+    throw std::invalid_argument(
+        "proxy_provider.health_check_url 必须是包含主机的 HTTP(S) URL。");
+  }
+  return url;
+}
+
 static bool pathInsideRoot(const std::string &path, const std::string &root) {
   return isPathInScope(path, root);
 }
@@ -880,6 +889,25 @@ int readRuleset(YAML::Node node, string_array &dest, bool scope_limit = true,
   return importItems(dest, scope_limit, context);
 }
 
+RulesetDelivery rulesetDelivery(RulesetRefreshMode mode, ruleset_type type,
+                               const std::string &path, const RulesetOptions &options) {
+  if (mode == RulesetRefreshMode::FetchAll ||
+      !(startsWith(path, "https://") || startsWith(path, "http://")))
+    return RulesetDelivery::ServerFetched;
+  const bool clash_type = type == RULESET_CLASH_DOMAIN || type == RULESET_CLASH_IPCIDR ||
+                          type == RULESET_CLASH_CLASSICAL;
+  if (mode == RulesetRefreshMode::PreferClashClassicalProviders ||
+      (mode == RulesetRefreshMode::PreferClashProviders && clash_type))
+    return RulesetDelivery::ClashProvider;
+  if (mode == RulesetRefreshMode::PreferNativeStashProviders && clash_type) {
+    const auto name = toLower(path.substr(0, path.find_first_of("?#")));
+    if (!options.stash_format.empty() || endsWith(name, ".mrs") ||
+        endsWith(name, ".yaml") || endsWith(name, ".yml"))
+      return RulesetDelivery::NativeStashProvider;
+  }
+  return RulesetDelivery::ServerFetched;
+}
+
 void refreshRulesets(RulesetConfigs &ruleset_list,
                      std::vector<RulesetContent> &ruleset_content_array,
                      FetchContext context, RulesetRefreshMode mode,
@@ -887,7 +915,7 @@ void refreshRulesets(RulesetConfigs &ruleset_list,
   RequestStageTimer rules_timer(RequestStage::Rules);
   ruleset_content_array.clear();
   ruleset_content_array.reserve(ruleset_list.size());
-  std::string rule_group, rule_url, rule_url_typed, interval;
+  std::string rule_group, rule_url, rule_url_typed;
   RulesetContent rc;
 
   const Settings &settings = effectiveSettings();
@@ -934,20 +962,8 @@ void refreshRulesets(RulesetConfigs &ruleset_list,
                "正在更新规则集 URL：'" + summarizeUrlForLog(rule_url) +
                    "'，策略组：'" +
                    rule_group + "'。");
-      std::string native_rule_path = toLower(rule_url);
-      const size_t native_rule_query = native_rule_path.find_first_of("?#");
-      if (native_rule_query != std::string::npos)
-        native_rule_path.erase(native_rule_query);
-      const bool native_stash_provider =
-          mode == RulesetRefreshMode::PreferNativeStashProviders &&
-          (startsWith(rule_url, "https://") || startsWith(rule_url, "http://")) &&
-          (type == RULESET_CLASH_DOMAIN || type == RULESET_CLASH_IPCIDR ||
-           type == RULESET_CLASH_CLASSICAL) &&
-          (!x.Options.stash_format.empty() ||
-           endsWith(native_rule_path, ".mrs") ||
-           endsWith(native_rule_path, ".yaml") ||
-           endsWith(native_rule_path, ".yml"));
-      if (!native_stash_provider && reusable_content &&
+      const auto delivery = rulesetDelivery(mode, type, rule_url, x.Options);
+      if (delivery == RulesetDelivery::ServerFetched && reusable_content &&
           reusable_content->size() == ruleset_list.size())
         rc = (*reusable_content)[source_index];
       else
@@ -955,14 +971,13 @@ void refreshRulesets(RulesetConfigs &ruleset_list,
               rule_url,
               rule_url_typed,
               type,
-              native_stash_provider
-                  ? makeReadyStringFuture("")
+              delivery != RulesetDelivery::ServerFetched
+                  ? std::shared_future<std::string>{}
                   : fetchFileAsync(rule_url, proxy, settings.cacheRuleset, true,
                                    settings.asyncFetchRuleset, context),
               x.Interval,
               x.Options,
-              native_stash_provider ? RulesetDelivery::NativeStashProvider
-                                    : RulesetDelivery::ServerFetched,
+              delivery,
               {}};
     }
     ruleset_content_array.emplace_back(std::move(rc));
@@ -1063,6 +1078,15 @@ void readYAMLConf(YAML::Node &node,
       }
       global.proxyProviderDirect =
           requireProxyProviderDirect(proxy_direct.as<std::string>());
+    }
+    const YAML::Node health_check_url = proxy_provider["health_check_url"];
+    if (health_check_url.IsDefined() && !health_check_url.IsNull()) {
+      if (!health_check_url.IsScalar()) {
+        throw std::invalid_argument(
+            "proxy_provider.health_check_url 必须是字符串。");
+      }
+      global.proxyProviderHealthCheckUrl =
+          readProxyProviderHealthCheckUrl(health_check_url.as<std::string>());
     }
   }
 
@@ -1409,6 +1433,16 @@ void readTOMLConf(toml::value &root,
       }
       global.proxyProviderDirect = proxy_direct.as_boolean();
     }
+    if (section_proxy_provider.contains("health_check_url")) {
+      const auto &health_check_url =
+          section_proxy_provider.as_table().at("health_check_url");
+      if (!health_check_url.is_string()) {
+        throw std::invalid_argument(
+            "proxy_provider.health_check_url 必须是字符串。");
+      }
+      global.proxyProviderHealthCheckUrl =
+          readProxyProviderHealthCheckUrl(health_check_url.as_string());
+    }
   }
 
   if (filter)
@@ -1566,8 +1600,10 @@ void readTOMLConf(toml::value &root,
     global.cacheSubscription = cache_subscription;
     global.cacheConfig = cache_config;
     global.cacheRuleset = cache_ruleset;
+    find_if_exist(section_advanced, "serve_cache_on_fetch_fail", global.serveCacheOnFetchFail);
   } else {
     global.cacheSubscription = global.cacheConfig = global.cacheRuleset = 0;
+    global.serveCacheOnFetchFail = false;
   }
 
   auto section_statistics =
@@ -1685,6 +1721,7 @@ bool readConf() {
     global.proxyBypass = kDefaultProxyBypass;
     global.proxyProviderInterval = kDefaultProxyProviderInterval;
     global.proxyProviderDirect = kDefaultProxyProviderDirect;
+    global.proxyProviderHealthCheckUrl.clear();
     global.stashBase = kDefaultStashRuleBase;
     global.surgePolicyPath = true;
     global.surfboardPolicyPath = true;
@@ -1846,6 +1883,10 @@ bool readConf() {
       ini.get_if_exist("proxy_direct", proxy_direct);
       global.proxyProviderDirect =
           requireProxyProviderDirect(proxy_direct);
+    }
+    if (ini.item_exist("health_check_url")) {
+      global.proxyProviderHealthCheckUrl =
+          readProxyProviderHealthCheckUrl(ini.get("health_check_url"));
     }
   }
 
@@ -2130,9 +2171,7 @@ ExternalConfigLoadStatus loadExternalYAML(YAML::Node &node,
                                           ExternalConfig &ext,
                                           FetchContext context) {
   const Settings &settings = effectiveSettings();
-  YAML::Node section = node["custom"], object;
-  std::string name, type, url, interval;
-  std::string group, strLine;
+  YAML::Node section = node["custom"];
 
   section["clash_rule_base"] >> ext.clash_rule_base;
   section["surge_rule_base"] >> ext.surge_rule_base;

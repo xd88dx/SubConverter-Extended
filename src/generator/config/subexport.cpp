@@ -25,6 +25,7 @@
 #include "nodemanip.h"
 #include "parser/config/proxy.h"
 #include "parser/mieru_uri.h"
+#include "parser/subscription_userinfo.h"
 #include "ruleconvert.h"
 #include "script/script_quickjs.h"
 #include "utils/bitwise.h"
@@ -2234,11 +2235,48 @@ static void proxyToClashImpl(std::vector<Proxy> &nodes, YAML::Node &yamlnode,
   // 立即生成 proxy-providers 配置段（在 proxy-groups 之前）
   if (ext.use_proxy_provider && !ext.providers.empty()) {
     YAML::Node provider_node;
+    const YAML::Node base_providers = static_cast<const YAML::Node &>(yamlnode)["proxy-providers"];
+    std::unordered_set<std::string> template_paths;
+    if (base_providers.IsDefined() && base_providers.IsMap() && base_providers.size()) {
+      std::unordered_set<std::string_view> overrides;
+      for (const auto &provider : ext.providers)
+        overrides.insert(provider.name);
+      for (const auto &entry : base_providers) {
+        if (!entry.first.IsScalar() || overrides.contains(entry.first.Scalar()))
+          continue;
+        // Build a fresh map: overriding an anchored template entry in place
+        // would also replace unrelated providers aliased to it.
+        provider_node[entry.first.Scalar()] = entry.second;
+        if (!entry.second.IsMap()) continue;
+        const auto path = entry.second["path"];
+        if (path.IsScalar())
+          template_paths.insert(normalizeClashProviderPath(path.Scalar()));
+      }
+    }
+    if (!template_paths.empty()) {
+      auto used_paths = template_paths;
+      for (const auto &provider : ext.providers)
+        used_paths.insert(normalizeClashProviderPath(provider.path));
+      for (auto &provider : ext.providers) {
+        if (!template_paths.contains(normalizeClashProviderPath(provider.path)))
+          continue;
+        const auto stem = provider.path.substr(0, provider.path.rfind('.'));
+        for (size_t suffix = 1;; ++suffix) {
+          auto path = stem + "_" + std::to_string(suffix) + ".yaml";
+          if (used_paths.insert(normalizeClashProviderPath(path)).second) {
+            provider.path = std::move(path);
+            break;
+          }
+        }
+      }
+    }
+    const std::string health_check_url =
+        ext.provider_health_check_url.empty()
+            ? "https://www.gstatic.com/generate_204"
+            : ext.provider_health_check_url;
 
     for (const ProxyProvider &p : ext.providers) {
       YAML::Node single_provider = provider_node[p.name];
-      if (single_provider.IsDefined())
-        single_provider = YAML::Node();
       single_provider["type"] = std::string("http");
       single_provider["url"] = p.url;
       setClashInteger(single_provider["interval"], p.interval);
@@ -2268,7 +2306,7 @@ static void proxyToClashImpl(std::vector<Proxy> &nodes, YAML::Node &yamlnode,
       // 健康检查配置
       YAML::Node health_check = single_provider["health-check"];
       setClashBoolean(health_check["enable"], true);
-      health_check["url"] = std::string("https://www.gstatic.com/generate_204");
+      health_check["url"] = health_check_url;
       setClashInteger(health_check["interval"], 300);
 
       // 添加 override 配置（如果用户指定了 udp 或 scv 参数）
@@ -2296,6 +2334,8 @@ static void proxyToClashImpl(std::vector<Proxy> &nodes, YAML::Node &yamlnode,
       }
     }
 
+    if (base_providers.IsDefined())
+      yamlnode.remove("proxy-providers");
     yamlnode["proxy-providers"] = provider_node;
     writeLog(LOG_LEVEL_INFO,
              "已生成 " + std::to_string(ext.providers.size()) +
@@ -2404,6 +2444,7 @@ static void proxyToClashImpl(std::vector<Proxy> &nodes, YAML::Node &yamlnode,
               has_regex = !regex_pattern.empty();
               break;
             }
+            continue;
           }
 
           std::string group_target, group_filter;
@@ -2649,7 +2690,7 @@ std::string proxyToClash(std::vector<Proxy> &nodes,
   if (has_external_rules) {
     yamlnode.remove(rules_field_name);
     rulesetToClash(yamlnode, ruleset_content_array, true,
-                   ext.clash_new_field_name, ext.rule_stats);
+                   ext.clash_new_field_name, ext.rule_stats, max_output_bytes);
     string_array generated_rules;
     if (yamlnode[rules_field_name].IsDefined() &&
         yamlnode[rules_field_name].IsSequence())
@@ -2663,14 +2704,14 @@ std::string proxyToClash(std::vector<Proxy> &nodes,
   if (bounded_output) {
     rulesetToClash(yamlnode, ruleset_content_array,
                    ext.overwrite_original_rules, ext.clash_new_field_name,
-                   ext.rule_stats);
+                   ext.rule_stats, max_output_bytes);
     return dump_with_extracted_fields();
   }
 
   std::string output_content =
       rulesetToClashStr(yamlnode, ruleset_content_array,
                         ext.overwrite_original_rules, ext.clash_new_field_name,
-                        ext.rule_stats);
+                        ext.rule_stats, max_output_bytes);
 
   // 提取 proxy-providers，手动控制输出顺序
   // 使用之前在 998-1002 行已提取的 proxy_providers_yaml
@@ -4215,7 +4256,7 @@ static std::string proxyToStashImpl(
     std::string stash_rule_error;
     if (!rulesetToStash(root, ruleset_content_array,
                         ext.overwrite_original_rules, ext.stash_rule_stats,
-                        ext.rule_stats, stash_rule_error)) {
+                        ext.rule_stats, stash_rule_error, max_output_bytes)) {
       ext.external_rule_error = std::move(stash_rule_error);
       writeLog(LOG_LEVEL_WARNING,
                "STASH_RULE_GENERATION input=" +
@@ -4490,6 +4531,8 @@ std::string proxyToStash(std::vector<Proxy> &nodes,
     return proxyToStashImpl(nodes, base_conf, ruleset_content_array,
                             extra_proxy_group, ext, max_output_bytes);
   } catch (const BoundedOutputExceeded &) {
+    throw;
+  } catch (const RulesetConversionError &) {
     throw;
   } catch (const std::exception &e) {
     writeLog(LOG_LEVEL_ERROR,
@@ -5040,7 +5083,7 @@ std::string proxyToSurge(std::vector<Proxy> &nodes,
   if (ext.enable_rule_generator)
     rulesetToSurge(ini, ruleset_content_array, surge_ver,
                    ext.overwrite_original_rules, ext.managed_config_prefix,
-                   ext.rule_stats);
+                   ext.rule_stats, max_output_bytes);
 
   return ini.to_string(max_output_bytes);
 }
@@ -6256,7 +6299,8 @@ std::string proxyToQuan(std::vector<Proxy> &nodes, const std::string &base_conf,
     return "";
   }
 
-  proxyToQuan(nodes, ini, ruleset_content_array, extra_proxy_group, ext);
+  proxyToQuan(nodes, ini, ruleset_content_array, extra_proxy_group, ext,
+              max_output_bytes);
 
   if (ext.nodelist) {
     string_array allnodes;
@@ -6275,7 +6319,7 @@ std::string proxyToQuan(std::vector<Proxy> &nodes, const std::string &base_conf,
 void proxyToQuan(std::vector<Proxy> &nodes, INIReader &ini,
                  std::vector<RulesetContent> &ruleset_content_array,
                  const ProxyGroupConfigs &extra_proxy_group,
-                 extra_settings &ext) {
+                 extra_settings &ext, size_t max_output_bytes) {
   TargetGenerationStats &generation_stats = ext.target_generation_stats;
   generation_stats = TargetGenerationStats{};
   generation_stats.input_nodes = nodes.size();
@@ -6416,7 +6460,7 @@ void proxyToQuan(std::vector<Proxy> &nodes, INIReader &ini,
     string_array filtered_nodelist;
     std::string type;
     std::string singlegroup;
-    std::string name, proxies;
+    std::string proxies;
 
     switch (x.Type) {
     case ProxyGroupType::Select:
@@ -6472,7 +6516,7 @@ void proxyToQuan(std::vector<Proxy> &nodes, INIReader &ini,
 
   if (ext.enable_rule_generator)
     rulesetToSurge(ini, ruleset_content_array, -2, ext.overwrite_original_rules,
-                   "", ext.rule_stats);
+                   "", ext.rule_stats, max_output_bytes);
 }
 
 static std::string escapeQuanXRegexLiteral(const std::string &value) {
@@ -6691,7 +6735,8 @@ std::string proxyToQuanX(std::vector<Proxy> &nodes,
 
   if (!ext.nodelist)
     appendQuanXServerRemotes(ini, ext);
-  proxyToQuanX(nodes, ini, ruleset_content_array, extra_proxy_group, ext);
+  proxyToQuanX(nodes, ini, ruleset_content_array, extra_proxy_group, ext,
+               max_output_bytes);
   if (!ext.nodelist)
     ext.target_generation_stats.remote_references_emitted =
         ext.quanx_server_remotes.size();
@@ -6713,7 +6758,7 @@ std::string proxyToQuanX(std::vector<Proxy> &nodes,
 void proxyToQuanX(std::vector<Proxy> &nodes, INIReader &ini,
                   std::vector<RulesetContent> &ruleset_content_array,
                   const ProxyGroupConfigs &extra_proxy_group,
-                  extra_settings &ext) {
+                  extra_settings &ext, size_t max_output_bytes) {
   TargetGenerationStats &generation_stats = ext.target_generation_stats;
   generation_stats = TargetGenerationStats{};
   generation_stats.input_nodes = nodes.size();
@@ -7102,7 +7147,7 @@ void proxyToQuanX(std::vector<Proxy> &nodes, INIReader &ini,
 
   if (ext.enable_rule_generator)
     rulesetToSurge(ini, ruleset_content_array, -1, ext.overwrite_original_rules,
-                   ext.managed_config_prefix, ext.rule_stats);
+                   ext.managed_config_prefix, ext.rule_stats, max_output_bytes);
 }
 
 std::string proxyToSSD(std::vector<Proxy> &nodes, std::string &group,
@@ -7129,24 +7174,20 @@ std::string proxyToSSD(std::vector<Proxy> &nodes, std::string &group,
   writer.Key("password");
   writer.String("password");
   if (!userinfo.empty()) {
-    std::string data = replaceAllDistinct(userinfo, "; ", "&");
-    std::string upload = getUrlArg(data, "upload"),
-                download = getUrlArg(data, "download"),
-                total = getUrlArg(data, "total"),
-                expiry = getUrlArg(data, "expire");
-    double used = (to_number(upload, 0.0) + to_number(download, 0.0)) /
+    const auto fields = parseSubscriptionUserInfoFields(userinfo);
+    double used = (to_number(fields.upload, 0.0) +
+                   to_number(fields.download, 0.0)) /
                   std::pow(1024, 3) * 1.0,
-           tot = to_number(total, 0.0) / std::pow(1024, 3) * 1.0;
+           tot = to_number(fields.total, 0.0) / std::pow(1024, 3) * 1.0;
     writer.Key("traffic_used");
     writer.Double(used);
     writer.Key("traffic_total");
     writer.Double(tot);
-    if (!expiry.empty()) {
-      const time_t rawtime = to_int(expiry);
-      char buffer[30];
-      struct tm dt;
-      localtime_r(&rawtime, &dt);
-      strftime(buffer, sizeof(buffer), "%Y-%m-%d %H:%M", &dt);
+    const auto expiry = to_number<time_t>(fields.expire, 0);
+    char buffer[30];
+    struct tm dt;
+    if (expiry > 0 && localtime_r(&expiry, &dt) &&
+        strftime(buffer, sizeof(buffer), "%Y-%m-%d %H:%M", &dt)) {
       writer.Key("expiry");
       writer.String(buffer);
     }
@@ -7230,7 +7271,8 @@ std::string proxyToMellow(std::vector<Proxy> &nodes,
     return "";
   }
 
-  proxyToMellow(nodes, ini, ruleset_content_array, extra_proxy_group, ext);
+  proxyToMellow(nodes, ini, ruleset_content_array, extra_proxy_group, ext,
+                max_output_bytes);
 
   return ini.to_string(max_output_bytes);
 }
@@ -7238,7 +7280,7 @@ std::string proxyToMellow(std::vector<Proxy> &nodes,
 void proxyToMellow(std::vector<Proxy> &nodes, INIReader &ini,
                    std::vector<RulesetContent> &ruleset_content_array,
                    const ProxyGroupConfigs &extra_proxy_group,
-                   extra_settings &ext) {
+                   extra_settings &ext, size_t max_output_bytes) {
   TargetGenerationStats &generation_stats = ext.target_generation_stats;
   generation_stats = TargetGenerationStats{};
   generation_stats.input_nodes = nodes.size();
@@ -7246,7 +7288,7 @@ void proxyToMellow(std::vector<Proxy> &nodes, INIReader &ini,
   std::string url;
   tribool tfo, scv;
   std::vector<Proxy> nodelist;
-  string_array vArray, remarks_list;
+  string_array remarks_list;
   RemarkSet used_remarks;
   used_remarks.reserve(nodes.size());
 
@@ -7381,7 +7423,7 @@ void proxyToMellow(std::vector<Proxy> &nodes, INIReader &ini,
 
   if (ext.enable_rule_generator)
     rulesetToSurge(ini, ruleset_content_array, 0, ext.overwrite_original_rules,
-                   "", ext.rule_stats);
+                   "", ext.rule_stats, max_output_bytes);
 }
 
 static std::string clampLoonAlias(const std::string &alias,
@@ -7865,7 +7907,7 @@ std::string proxyToLoon(std::vector<Proxy> &nodes, const std::string &base_conf,
   for (const ProxyGroupConfig &x : extra_proxy_group) {
     const size_t current_group_index = ++loon_group_index;
     string_array filtered_nodelist;
-    std::string group, group_extra;
+    std::string group;
 
     switch (x.Type) {
     case ProxyGroupType::Select:
@@ -7993,7 +8035,7 @@ std::string proxyToLoon(std::vector<Proxy> &nodes, const std::string &base_conf,
 
   if (ext.enable_rule_generator)
     rulesetToSurge(ini, ruleset_content_array, -4, ext.overwrite_original_rules,
-                   ext.managed_config_prefix, ext.rule_stats);
+                   ext.managed_config_prefix, ext.rule_stats, max_output_bytes);
 
   return ini.to_string(max_output_bytes);
 }
@@ -8826,7 +8868,7 @@ std::string proxyToSingBox(std::vector<Proxy> &nodes,
     return json | SerializeObject(max_output_bytes);
 
   rulesetToSingBox(json, ruleset_content_array, ext.overwrite_original_rules,
-                   ext.rule_stats);
+                   ext.rule_stats, max_output_bytes);
 
   return json | SerializeObject(max_output_bytes);
 }

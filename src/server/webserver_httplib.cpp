@@ -826,8 +826,10 @@ static httplib::Server::Handler makeHandler(const responseRoute &rr,
         std::weak_ptr<WaitableResponse> weak = waitable;
         cancellation_registration =
             telemetry.context->registerCancellationCallback([weak] {
-              if (auto retained = weak.lock())
+              if (auto retained = weak.lock()) {
+                std::lock_guard<std::mutex> lock(retained->mutex);
                 retained->condition.notify_all();
+              }
             });
       }
       rr.async_rc(
@@ -857,8 +859,11 @@ static httplib::Server::Handler makeHandler(const responseRoute &rr,
         waitable->condition.wait(lock, finished_or_cancelled);
       } else if (!waitable->condition.wait_until(
                      lock, deadline, finished_or_cancelled)) {
+        // Cancellation may synchronously deliver the async response callback.
+        lock.unlock();
         telemetry.context->requestCancellation(
             RequestCancellationReason::Deadline);
+        lock.lock();
       }
       if (waitable->completed) {
         resp = std::move(waitable->response);
@@ -948,7 +953,7 @@ int WebServer::start_web_server_multi(listener_args *args) {
     backend = "beast";
   if (backend == "beast")
     return startBeastWebServer(*this, args);
-  if (!backend.empty() && backend != "httplib") {
+  if (backend != "httplib") {
     writeLog(LOG_LEVEL_FATAL,
              "HTTP_BACKEND_INVALID value_length=" +
                  std::to_string(backend.size()));

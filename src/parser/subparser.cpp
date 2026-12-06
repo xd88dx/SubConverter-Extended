@@ -431,6 +431,23 @@ std::string decodedUrlArg(const std::string &query, const std::string &key) {
     return urlDecode(getUrlArg(query, key));
 }
 
+std::string resolveVlessRealitySni(const ParsedShareUri &parsed) {
+    const string_array parameters = split(parsed.query, "&");
+    for (auto it = parameters.rbegin(); it != parameters.rend(); ++it) {
+        const size_t separator = it->find('=');
+        if (urlDecode(it->substr(0, separator)) != "sni")
+            continue;
+        if (separator == std::string::npos)
+            return {};
+        return urlDecode(it->substr(separator + 1));
+    }
+
+    // Only an omitted SNI inherits the remote host.
+    if (isIPv4(parsed.host) || isIPv6(parsed.host))
+        return {};
+    return parsed.host;
+}
+
 std::vector<std::string> getUrlAlpnList(const std::string &query) {
     std::vector<std::string> result;
     for (std::string item : split(decodedUrlArg(query, "alpn"), ",")) {
@@ -1192,6 +1209,12 @@ void explodeVmessConf(std::string content, std::vector<Proxy> &nodes) {
                 if (nodejson.HasMember(streamset.data()) && nodejson[streamset.data()].IsObject()) {
                     net = GetMember(nodejson[streamset.data()], "network");
                     tls = GetMember(nodejson[streamset.data()], "security");
+                    if (tls == "tls") {
+                        const auto &stream_settings = nodejson[streamset.data()];
+                        const auto tls_settings = stream_settings.FindMember("tlsSettings");
+                        if (tls_settings != stream_settings.MemberEnd())
+                            sni = GetMember(tls_settings->value, "serverName");
+                    }
                     if (net == "ws") {
                         if (nodejson[streamset.data()].HasMember(wsset.data()) &&
                             nodejson[streamset.data()][wsset.data()].IsObject())
@@ -1227,7 +1250,7 @@ void explodeVmessConf(std::string content, std::vector<Proxy> &nodes) {
                     }
                 }
                 vmessConstruct(node, V2RAY_DEFAULT_GROUP, add + ":" + port, add, port, type, id, aid, net, cipher, path,
-                               host, edge, tls, "", std::vector<std::string>{}, udp, tfo, scv);
+                               host, edge, tls, sni, std::vector<std::string>{}, udp, tfo, scv);
                 nodes.emplace_back(std::move(node));
             }
             return;
@@ -1364,7 +1387,7 @@ void explodeSS(std::string ss, Proxy &node) {
 void explodeSSD(std::string link, std::vector<Proxy> &nodes) {
     Document jsondata;
     uint32_t index = nodes.size(), listType = 0, listCount = 0;
-    std::string group, port, method, password, server, remarks;
+    std::string group, port, method, password;
     std::string plugin, pluginopts;
     std::map<uint32_t, std::string> node_map;
 
@@ -1393,13 +1416,6 @@ void explodeSSD(std::string link, std::vector<Proxy> &nodes) {
 
     rapidjson::Value singlenode;
     for (uint32_t i = 0; i < listCount; i++) {
-        //get default info
-        port = GetMember(jsondata, "port");
-        method = GetMember(jsondata, "encryption");
-        password = GetMember(jsondata, "password");
-        plugin = GetMember(jsondata, "plugin");
-        pluginopts = GetMember(jsondata, "plugin_options");
-
         //get server-specific info
         switch (listType) {
             case 0:
@@ -1411,8 +1427,20 @@ void explodeSSD(std::string link, std::vector<Proxy> &nodes) {
             default:
                 continue;
         }
-        singlenode["server"] >> server;
-        GetMember(singlenode, "remarks", remarks);
+        if (!singlenode.IsObject())
+            continue;
+        const auto server = singlenode.FindMember("server");
+        if (server == singlenode.MemberEnd() || !server->value.IsString() ||
+            server->value.GetString()[0] == '\0')
+            continue;
+
+        port = GetMember(jsondata, "port");
+        method = GetMember(jsondata, "encryption");
+        password = GetMember(jsondata, "password");
+        plugin = GetMember(jsondata, "plugin");
+        pluginopts = GetMember(jsondata, "plugin_options");
+
+        const std::string remarks = GetMember(singlenode, "remarks");
         GetMember(singlenode, "port", port);
         GetMember(singlenode, "encryption", method);
         GetMember(singlenode, "password", password);
@@ -1423,7 +1451,7 @@ void explodeSSD(std::string link, std::vector<Proxy> &nodes) {
             continue;
 
         Proxy node;
-        ssConstruct(node, group, remarks, server, port, password, method, plugin, pluginopts);
+        ssConstruct(node, group, remarks, server->value.GetString(), port, password, method, plugin, pluginopts);
         node.Id = index;
         nodes.emplace_back(std::move(node));
         index++;
@@ -2218,7 +2246,7 @@ void explodeClash(Node yamlnode, std::vector<Proxy> &nodes) {
     uint32_t index = nodes.size();
     const std::string section = yamlnode["proxies"].IsDefined() ? "proxies" : "Proxy";
     for (uint32_t i = 0; i < yamlnode[section].size(); i++) {
-        std::string proxytype, ps, server, port, cipher, group, password = "", ports, tempPassword; //common
+        std::string proxytype, ps, server, port, cipher, group, password = "", ports; //common
         std::string type = "none", id, aid = "0", net = "tcp", path, host, edge, tls, sni; //vmess
         std::string fp = "chrome", pbk, sid, packet_encoding; //vless
         std::string plugin, pluginopts, pluginopts_mode, pluginopts_host, pluginopts_mux; //ss
@@ -3088,11 +3116,15 @@ void explodeStdVless(std::string vless, Proxy &node) {
     std::string encryption = decodedUrlArg(parsed.query, "encryption");
     if (encryption.empty())
         encryption = "none";
+    const std::string security = decodedUrlArg(parsed.query, "security");
+    const std::string sni = security == "reality"
+                                ? resolveVlessRealitySni(parsed)
+                                : decodedUrlArg(parsed.query, "sni");
     vlessConstruct(node, XRAY_DEFAULT_GROUP, parsed.remark, parsed.host, parsed.port, type, parsed.user, "0", net,
                    "auto", decodedUrlArg(parsed.query, "flow"), mode, path, host, "",
-                   decodedUrlArg(parsed.query, "security"), decodedUrlArg(parsed.query, "pbk"),
+                   security, decodedUrlArg(parsed.query, "pbk"),
                    decodedUrlArg(parsed.query, "sid"), decodedUrlArg(parsed.query, "fp"),
-                   decodedUrlArg(parsed.query, "sni"), getUrlAlpnList(parsed.query),
+                   sni, getUrlAlpnList(parsed.query),
                    decodedUrlArg(parsed.query, "packet-encoding"), tribool(), tribool(),
                    getXrayAllowInsecure(parsed.query), tribool(), "",
                    tribool(), encryption);
@@ -3872,10 +3904,10 @@ bool explodeSurge(std::string surge, std::vector<Proxy> &nodes) {
 
     for (auto &x: proxies) {
         std::string remarks, server, port, method, username, password, sni; //common
-        std::string plugin, pluginopts, pluginopts_mode, pluginopts_host, mod_url, mod_md5; //ss
+        std::string plugin, pluginopts, pluginopts_mode, pluginopts_host; //ss
         std::string id, net, tls, host, edge, path, fp; //v2
         std::string protocol, protoparam; //ssr
-        std::string section, ip, ipv6, private_key, public_key, mtu, test_url, client_id, peer, keepalive; //wireguard
+        std::string section, ip, ipv6, private_key, mtu, test_url, peer, keepalive; //wireguard
         string_array dns_servers;
         string_multimap wireguard_config;
         std::string version, aead = "1", obfs_uri, reuse_text, snell_mode,
@@ -3916,22 +3948,8 @@ bool explodeSurge(std::string surge, std::vector<Proxy> &nodes) {
             case "reject-tinygif"_hash:
                 continue;
             case "custom"_hash: //surge 2 style custom proxy
-                //remove module detection to speed up parsing and compatible with broken module
-                /*
-                mod_url = trim(configs[5]);
-                if(parsedMD5.count(mod_url) > 0)
-                {
-                    mod_md5 = parsedMD5[mod_url]; //read calculated MD5 from map
-                }
-                else
-                {
-                    mod_md5 = getMD5(webGet(mod_url)); //retrieve module and calculate MD5
-                    parsedMD5.insert(std::pair<std::string, std::string>(mod_url, mod_md5)); //save unrecognized module MD5 to map
-                }
-                */
-
-                //if(mod_md5 == modSSMD5) //is SSEncrypt module
             {
+                // Ignore the legacy module URL so unavailable modules still parse.
                 if (configs.size() < 5)
                     continue;
                 server = trim(configs[1]);
@@ -3980,8 +3998,6 @@ bool explodeSurge(std::string surge, std::vector<Proxy> &nodes) {
                 ssConstruct(node, SS_DEFAULT_GROUP, remarks, server, port, password, method, plugin, pluginopts, udp,
                             tfo, scv);
             }
-            //else
-            //    continue;
             break;
             case "ss"_hash: //surge 3 style ss proxy
                 server = trim(configs[1]);
@@ -5296,18 +5312,16 @@ void explodeSingbox(rapidjson::Value &outbounds, std::vector<Proxy> &nodes) {
     uint32_t index = nodes.size();
     for (rapidjson::SizeType i = 0; i < outbounds.Size(); ++i) {
         if (outbounds[i].IsObject()) {
-            std::string proxytype, ps, server, port, cipher, group, password, ports, tempPassword; //common
+            std::string proxytype, ps, server, port, cipher, group, password, ports; //common
             std::string type = "none", id, aid = "0", net = "tcp", path, host, edge, tls, sni; //vmess
-            std::string fp = "chrome", pbk, sid, packet_encoding; //vless
-            std::string plugin, pluginopts, pluginopts_mode, pluginopts_host, pluginopts_mux; //ss
-            std::string protocol, protoparam, obfs, obfsparam; //ssr
+            std::string pbk, sid, packet_encoding; //vless
+            std::string plugin, pluginopts; //ss
             std::string flow, mode; //trojan
             std::string user; //socks
-            std::string ip, ipv6, private_key, public_key, mtu; //wireguard
+            std::string public_key; //wireguard
             std::string auth, auth_str, up, down, obfsParam, insecure, alpn,
                         hysteria_network, hop_interval; //hysteria
             std::string obfsPassword; //hysteria2
-            string_array dns_server;
             std::string fingerprint;
             std::string congestion_control, udp_relay_mode; //quic
             tribool udp, tfo, scv, rrt, disableSni;
