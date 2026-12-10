@@ -25,6 +25,16 @@ SubConverter-Extended 接受缺陷修复、兼容性改进、文档修正和可�
 
 仓库不再维护自动化测试或 PR 验证门禁。CodeQL 独立扫描 `dev` 的源码，不作为自动合并或发布的前置条件。构建和发布流程继续负责生成制品、记录版本身份和防止覆盖历史版本；功能与兼容性由维护者人工验证。
 
+## 逐订阅前置代理
+
+在生成 Clash/ClashR 完整配置时，HTTP(S) 订阅来源可用 `dialer-proxy:` 指定前置代理。以下示例为外层 `url` 查询参数解码后的内容。
+
+```text
+tag:Landing,provider:Landing,dialer-proxy:FrontProxy,https://landing.example/sub|tag:Front,provider:Front,https://front.example/sub
+```
+
+将整段来源字符串编码为 `url` 参数。示例在 `Landing` 的 `override.dialer-proxy` 中写入 `FrontProxy`。在 `config` 中定义 `FrontProxy`，让它只引用 `Front`，再由业务策略组引用 `Landing`。现有链接可直接用于新版。
+
 ## 逐订阅 User-Agent 的开发验证
 
 `target=clash` 的 HTTP(S) proxy-provider 来源支持可选 `ua:` 前缀，可与 `provider:`、`tag:`、`interval:`、`proxy_direct:` 组合。以下为外层 `url` 查询参数解码后的来源字符串：
@@ -50,6 +60,14 @@ UA 先按 URI 组件百分号编码，再将组合后的来源字符串编码为
 启用后保持现有原版兼容逻辑：清理名称开头原有范围内的 Emoji、执行 rename、添加首条匹配的 Emoji。不改为只清理国旗，不清理名称中间的 Emoji，也不增加前缀防重。已有的正则兼容限制和告警策略继续保留。
 
 总开关开启后，服务端解析、`list=true` 和混合输入中的直接节点保持原有参数语义；其中 `emoji=false` 仍表示去旧、不添加，不能用它代替总开关关闭。开发验证应覆盖三种配置格式的开启、关闭、缺省及重载删除字段，检查请求与外部配置不能绕过关闭状态，并验证原有 rename、混合输入、传统输出和远程订阅模式。开启状态需与改动前的结果对照，确认 Provider 的订阅地址、缓存路径和其他字段不变。测试使用仓库外临时用例，不新增仓库测试或 CI 门禁。
+
+## Surge 6 的 VLESS 导出
+
+Surge iOS 6.0.0 和 Surge Mac 6.12.0 起可使用原生 VLESS 策略。将 Clash 订阅转换为节点列表时，使用 `/sub?target=surge&ver=6&list=true&url=<编码后的订阅地址>`。验证完整配置时，使用同一输入并移除 `list=true`。如果服务端启用了 `policy-path`，远程订阅仍按现有设置处理。
+
+人工验证应覆盖 TCP、WebSocket、HTTPUpgrade、gRPC 和基础 XHTTP，并分别核对 TLS 的 SNI、WebSocket 的 Host、REALITY 公钥和短 ID。Vision 仅用于兼容的传输与加密组合。客户端 TLS 指纹沿用 Surge 的默认设置。包含 mKCP、拆分上下行的 XHTTP 或无法保留的证书配置时，应跳过相应节点。混合列表保留可导出的节点，全部节点均不兼容时返回 HTTP 400。旧版 Surge 和 Surfboard 不输出 VLESS。
+
+使用保留地址和测试凭据构造样例，将生成的策略放入完整测试配置，再用 [Surge 官方配置校验服务](https://manual.nssurge.com/tools/profile-validation.html) 检查语法。传输与安全组合见 [Surge VLESS 手册](https://manual.nssurge.com/policies/vless.html)。
 
 ## 敏感信息和安全问题
 
