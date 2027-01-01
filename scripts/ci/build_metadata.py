@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 
-DEVELOPMENT_CHANNELS = {"dev": 1, "v2": 2}
+DEVELOPMENT_CHANNELS = {"dev"}
 RELEASE_RE = re.compile(r"^v[0-9]+\.[0-9]+\.[0-9]+$")
 SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 
@@ -53,11 +53,10 @@ def resolve_build_metadata(
             or not ref.startswith("refs/heads/")
             or branch not in DEVELOPMENT_CHANNELS
         ):
-            raise ValueError("package-only builds require a manual dev or v2 branch dispatch")
+            raise ValueError("package-only builds require a manual dev branch dispatch")
         version = package_version.strip()
-        major = DEVELOPMENT_CHANNELS[branch]
-        if not RELEASE_RE.fullmatch(version) or not version.startswith(f"v{major}."):
-            raise ValueError(f"package version for {branch} must match v{major}.Y.Z")
+        if not RELEASE_RE.fullmatch(version) or not version.startswith(("v1.", "v2.")):
+            raise ValueError(f"package version for {branch} must match v1.Y.Z or v2.Y.Z")
         mode = "package"
     elif ref.startswith("refs/tags/"):
         mode = "release"

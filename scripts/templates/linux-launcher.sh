@@ -14,29 +14,22 @@ if [ "$CONFIG_DIR" = "__ROOT_BASE__" ]; then
 fi
 
 if [ "$CONFIG_MODE" = "portable" ]; then
-  # The released v1 updater calls this script for both validation probes.
-  # The dispatcher supplies a private data directory before launching C++.
-  if [ "${SUBCONVERTER_UPDATE_VALIDATION:-0}" = "1" ]; then
-    exec "$ROOT/subconverter" -f "${PREF_PATH:-}"
-  fi
-
-  for arg in "$@"; do
-    case "$arg" in
-      -f|--file|--analyze-policy|--analyze-policy=*) exec "$ROOT/subconverter" "$@" ;;
-    esac
-  done
-
+  # The legacy installer probes the staging tree and then the exchanged
+  # root. Neither probe should discover or initialize a user preference.
+  case "${SUBCONVERTER_UPDATE_VALIDATION:-0}:${SUBCONVERTER_RUNTIME_STATE_FILE:-}" in
+    1:*/validation-runtime-*.json) exec "$ROOT/sce" "$@" ;;
+  esac
+  validation=${SCE_UPDATE_VALIDATION:-${SUBCONVERTER_UPDATE_VALIDATION:-0}}
+  SCE_RUNTIME_STATE_FILE=${SCE_RUNTIME_STATE_FILE:-${SUBCONVERTER_RUNTIME_STATE_FILE:-}}
   UPDATE_STATE_DIR="${ROOT}.update"
   umask 077
   mkdir -p "$UPDATE_STATE_DIR"
-  if [ -z "${SUBCONVERTER_RUNTIME_STATE_FILE:-}" ]; then
-    SUBCONVERTER_RUNTIME_STATE_FILE="$UPDATE_STATE_DIR/runtime.json"
-    export SUBCONVERTER_RUNTIME_STATE_FILE
-  fi
+  export SCE_RUNTIME_STATE_FILE="${SCE_RUNTIME_STATE_FILE:-$UPDATE_STATE_DIR/runtime.json}"
 
-  if [ "$#" -eq 0 ] && [ -x "$ROOT/subconverter-update" ]; then
+  if [ "$validation" != "1" ] && \
+     [ -x "$ROOT/sce-update" ]; then
     recover_update() {
-      if "$ROOT/subconverter-update" recover; then
+      if "$ROOT/update.sh" recover; then
         return 0
       else
         recovery_result=$?
@@ -50,8 +43,8 @@ if [ "$CONFIG_MODE" = "portable" ]; then
 
     recover_update "$@"
 
-    if [ "${SUBCONVERTER_SKIP_AUTO_UPDATE:-0}" != "1" ]; then
-      if "$ROOT/subconverter-update" auto; then
+    if [ "${SCE_SKIP_AUTO_UPDATE:-${SUBCONVERTER_SKIP_AUTO_UPDATE:-0}}" != "1" ]; then
+      if "$ROOT/update.sh" auto; then
         automatic_result=0
       else
         automatic_result=$?
@@ -125,6 +118,25 @@ ensure_openwrt_resource_links() {
   fi
 }
 
+resolve_portable_config() {
+  if [ -n "${PREF_PATH:-}" ]; then
+    conf="$(join_config_path "$PREF_PATH")"
+    if [ ! -f "$conf" ]; then
+      create_config "$conf"
+      return
+    fi
+    printf '%s\n' "$conf"
+    return
+  fi
+
+  conf="$ROOT/base/pref.toml"
+  if [ ! -f "$conf" ]; then
+    create_config "$conf"
+    return
+  fi
+  printf '%s\n' "$conf"
+}
+
 resolve_openwrt_config() {
   if [ -n "${PREF_PATH:-}" ]; then
     conf="$(join_config_path "$PREF_PATH")"
@@ -169,14 +181,18 @@ resolve_openwrt_config() {
 if [ "$CONFIG_MODE" = "openwrt" ]; then
   if [ "${1:-}" = '--preferences' ]; then
     shift
-    exec "$ROOT/subconverter-preferences" "$@"
+    exec "$ROOT/sce-preferences" "$@"
   fi
+  CONFIG_DIR="$(/usr/libexec/subconverter-extended-config-dir "${PREF_PATH:-}")" || exit 1
   ensure_openwrt_resource_links
   CONF="$(resolve_openwrt_config)"
-  if [ -n "${SUBCONVERTER_RUNTIME_STATE_FILE:-}" ]; then
+  if [ -n "${SCE_RUNTIME_STATE_FILE:-${SUBCONVERTER_RUNTIME_STATE_FILE:-}}" ]; then
     md5sum < "$CONF" > /tmp/subconverter-extended/active-pref.md5
   fi
-  exec "$ROOT/subconverter" -f "$CONF"
+  exec "$ROOT/sce" -f "$CONF"
 fi
 
-exec "$ROOT/subconverter" --portable-start "$@"
+# Use the same version selector, rollback target and loader as direct invocation.
+CONF="$(resolve_portable_config)"
+cd "$ROOT"
+exec "$ROOT/sce" -f "$CONF"
